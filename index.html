@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Void Lance — Snap-Fire Survival Game</title>
+<meta name="description" content="Void Lance — tap to fire a plasma lance through alien formations before they reach your nexus. Free hyper-casual browser game, no download.">
+<meta name="keywords" content="void lance, hyper casual game, browser game, html5 game, free online game, tap game">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#050510">
+<meta property="og:title" content="Void Lance — Snap-Fire Survival">
+<meta property="og:description" content="A rotating aim marker orbits your nexus. Tap to fire. Pierce alien formations before your shield shatters. How long can you survive?">
+<meta property="og:image" content="https://balinti.github.io/cosmic-smash/preview.png">
+<meta property="og:url" content="https://balinti.github.io/cosmic-smash/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Void Lance — Free Browser Game">
+<meta name="twitter:description" content="Tap to snap-fire. Pierce alien bricks. Survive the swarm.">
+<meta name="twitter:image" content="https://balinti.github.io/cosmic-smash/preview.png">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;display:flex;justify-content:center;align-items:center;min-height:100vh;overflow:hidden;font-family:'Courier New',monospace}
+#wrap{position:relative;width:min(420px,100vw);height:min(750px,100vh)}
+canvas{width:100%;height:100%;display:block;touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── Canvas Setup ──────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const DPR = window.devicePixelRatio || 1;
+const W = 420, H = 750, CX = W / 2, CY = H / 2;
+canvas.width = W * DPR; canvas.height = H * DPR;
+ctx.scale(DPR, DPR);
+
+// roundRect polyfill
+if (!ctx.roundRect) {
+  ctx.roundRect = function(x, y, w, h, r) {
+    this.beginPath();
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y, x + w, y + h, r);
+    this.arcTo(x + w, y + h, x, y + h, r);
+    this.arcTo(x, y + h, x, y, r);
+    this.arcTo(x, y, x + w, y, r);
+    this.closePath();
+  };
+}
+
+// ── Constants ─────────────────────────────────────────────────────────────
+const NEXUS_R = 28, ORBIT_R = 58, AIM_R = 8;
+const BW = 26, BH = 16, BGAP = 3;
+const MAX_CRACKS = 3;
+const LANCE_DUR = 220, ZOOM_DUR = 400;
+
+// ── Persistence ───────────────────────────────────────────────────────────
+let bestScore = +localStorage.getItem('vl_best') || 0;
+let bestChain = +localStorage.getItem('vl_bestchain') || 0;
+let sessions = +localStorage.getItem('vl_sessions') || 0;
+const urlChallenge = +new URLSearchParams(location.search).get('challenge') || 0;
+
+// ── Starfield (static) ────────────────────────────────────────────────────
+const STARS = Array.from({length: 130}, () => ({
+  x: Math.random() * W, y: Math.random() * H,
+  r: Math.random() * 1.4 + 0.3, a: Math.random() * 0.7 + 0.2
+}));
+
+// ── Game State ────────────────────────────────────────────────────────────
+let state = 'start';
+let score, cracks, elapsed, hue;
+let longestChain, bricksDestroyed, swarmPhase;
+let aim, aim2, formations, lances, bolts, particles, popups, crackLines;
+let nexusPulse, nexusCrackT, spawnTimer, milestoneShown;
+let cam, shake, lastMs = 0;
+
+// ── Difficulty ────────────────────────────────────────────────────────────
+function getDiff(t) {
+  if (t < 15000) return {max:1, spd:(2*Math.PI)/3000, chain:false, wall:false, decoy:false, spiral:false, swarm:false};
+  if (t < 35000) return {max:2, spd:(2*Math.PI)/2200, chain:true,  wall:false, decoy:false, spiral:false, swarm:false};
+  if (t < 75000) return {max:3, spd:(2*Math.PI)/1800, chain:true,  wall:true,  decoy:false, spiral:false, swarm:false};
+  if (t < 90000) return {max:3, spd:(2*Math.PI)/1400, chain:true,  wall:true,  decoy:true,  spiral:true,  swarm:false};
+  return              {max:4, spd:(2*Math.PI)/1000, chain:true,  wall:true,  decoy:true,  spiral:true,  swarm:true};
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const easeOut = t => 1 - (1 - t) ** 3;
+
+function doShake(mag) { shake.mag = Math.max(shake.mag, mag); }
+
+function addParticles(x, y, n, h, spd = 3) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.28, s = (0.3 + Math.random() * 0.7) * spd;
+    particles.push({x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, r: 2 + Math.random()*3,
+      hue: h + Math.random()*30 - 15, age: 0});
+  }
+}
+
+function addPopup(x, y, text, h) { popups.push({x, y, text, hue: h, age: 0, dur: 900}); }
+
+function glow(x, y, r, h, a) {
+  for (let i = 3; i >= 1; i--) {
+    ctx.beginPath(); ctx.arc(x, y, r * i, 0, 6.28);
+    ctx.fillStyle = `hsla(${h},100%,60%,${a / (i * i * 0.8)})`; ctx.fill();
+  }
+}
+
+// Ray vs AABB — returns t along ray or -1 if no hit
+function rayAABB(ox, oy, dx, dy, ax, ay, aw, ah) {
+  const ix = 1/dx, iy = 1/dy;
+  const tx1 = (ax - ox)*ix, tx2 = (ax+aw - ox)*ix;
+  const ty1 = (ay - oy)*iy, ty2 = (ay+ah - oy)*iy;
+  const tmin = Math.max(Math.min(tx1,tx2), Math.min(ty1,ty2));
+  const tmax = Math.min(Math.max(tx1,tx2), Math.max(ty1,ty2));
+  return tmax >= 0 && tmin <= tmax ? tmin : -1;
+}
+
+// Get world-space AABB of a brick (axis-aligned, good enough at small angles)
+function brickAABB(f, b) {
+  const lx = b.dx - f.fw/2, ly = b.dy - f.fh/2;
+  const cos = Math.cos(f.rot), sin = Math.sin(f.rot);
+  const corners = [[lx,ly],[lx+BW,ly],[lx+BW,ly+BH],[lx,ly+BH]]
+    .map(([x,y]) => [f.x + cos*x - sin*y, f.y + sin*x + cos*y]);
+  const xs = corners.map(c=>c[0]), ys = corners.map(c=>c[1]);
+  return {ax: Math.min(...xs), ay: Math.min(...ys),
+          aw: Math.max(...xs)-Math.min(...xs), ah: Math.max(...ys)-Math.min(...ys)};
+}
+
+function brickCenter(f, b) {
+  const lx = b.dx - f.fw/2 + BW/2, ly = b.dy - f.fh/2 + BH/2;
+  const cos = Math.cos(f.rot), sin = Math.sin(f.rot);
+  return {x: f.x + cos*lx - sin*ly, y: f.y + sin*lx + cos*ly};
+}
+
+// ── Formation Spawn ───────────────────────────────────────────────────────
+let formId = 0;
+function spawnFormation(diff) {
+  const ang = Math.random() * 6.28;
+  const dist = Math.hypot(W, H) * 0.52;
+  const fx = CX + Math.cos(ang) * dist, fy = CY + Math.sin(ang) * dist;
+  const cols = diff.swarm ? 2 + (Math.random()*2|0) : 3 + (Math.random()*3|0);
+  const rows = diff.swarm ? 1 + (Math.random()*2|0) : 2 + (Math.random()*2|0);
+  const fw = cols*(BW+BGAP)-BGAP, fh = rows*(BH+BGAP)-BGAP;
+
+  const chainSet = new Set();
+  if (diff.chain && !diff.swarm) {
+    const nc = 1 + (diff.wall ? Math.random()<0.5?1:0 : 0);
+    while (chainSet.size < nc) chainSet.add(Math.random()*cols*rows|0);
+  }
+
+  const bricks = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const idx = r*cols+c;
+      const isChain = chainSet.has(idx);
+      const isDecoy = diff.decoy && !isChain && Math.random() < 0.13;
+      const isWall  = diff.wall  && !isChain && !isDecoy && Math.random() < 0.18;
+      bricks.push({
+        r, c, dx: c*(BW+BGAP), dy: r*(BH+BGAP),
+        hp: isWall ? 2 : 1, maxHp: isWall ? 2 : 1,
+        isChain, isDecoy, alive: true, flashAge: -1, dieAge: -1
+      });
+    }
+  }
+
+  const dx = CX-fx, dy = CY-fy, len = Math.hypot(dx,dy);
+  const spd = diff.swarm ? 0.04 : 0.021 + Math.random()*0.01;
+  formations.push({
+    id: formId++, x: fx, y: fy, vx: dx/len*spd, vy: dy/len*spd,
+    rot: diff.spiral ? ang : 0, rotSpd: diff.spiral ? (Math.random()-0.5)*0.0012 : 0,
+    bricks, cols, rows, fw, fh, hue: Math.random()*360, nearMiss: 0
+  });
+}
+
+// ── Fire ──────────────────────────────────────────────────────────────────
+function fire(angle) {
+  const ldx = Math.cos(angle), ldy = Math.sin(angle);
+  const farX = CX + ldx*1200, farY = CY + ldy*1200;
+  let impX = farX, impY = farY;
+  let firstT = 9999;
+
+  const hits = [];
+  const processed = new Set();
+
+  for (const f of formations) {
+    let fHit = false;
+    for (const b of f.bricks) {
+      if (!b.alive) continue;
+      const bb = brickAABB(f, b);
+      const t = rayAABB(CX, CY, ldx, ldy, bb.ax, bb.ay, bb.aw, bb.ah);
+      if (t >= 0) { hits.push({f, b, t}); fHit = true; if (t < firstT) { firstT = t; impX = CX+ldx*t; impY = CY+ldy*t; } }
+    }
+    // Near-miss
+    if (!fHit) {
+      const px = f.x-CX, py = f.y-CY, proj = px*ldx+py*ldy;
+      if (proj > 0) {
+        const perpSq = (px-ldx*proj)**2 + (py-ldy*proj)**2;
+        if (perpSq < (f.fw/2+12)**2) f.nearMiss = 500;
+      }
+    }
+  }
+
+  hits.sort((a,b) => a.t - b.t);
+
+  // Chain queue
+  const chainQueue = [];
+  let chainCount = 0;
+
+  function destroy(f, b) {
+    if (!b.alive || processed.has(b)) return;
+    processed.add(b);
+    if (b.isDecoy) {
+      b.alive = false; b.dieAge = 0;
+      const bc = brickCenter(f, b);
+      addPopup(bc.x, bc.y, 'DECOY!', 30);
+      addParticles(bc.x, bc.y, 4, 30, 1.5);
+      return;
+    }
+    b.hp--;
+    if (b.hp <= 0) {
+      b.alive = false; b.dieAge = 0;
+      score += b.isChain ? 100 : 50; bricksDestroyed++;
+      const bc = brickCenter(f, b);
+      addParticles(bc.x, bc.y, b.isChain ? 12 : 8, f.hue);
+      impX = lerp(impX, bc.x, 0.25); impY = lerp(impY, bc.y, 0.25);
+      if (b.isChain) chainQueue.push({f, b});
+    } else {
+      b.flashAge = 0;
+      const bc = brickCenter(f, b);
+      addParticles(bc.x, bc.y, 4, f.hue, 1.5);
+    }
+  }
+
+  for (const {f, b} of hits) destroy(f, b);
+
+  while (chainQueue.length) {
+    const {f, b: src} = chainQueue.shift();
+    chainCount++;
+    const srcW = brickCenter(f, src);
+    // Same formation adjacents
+    for (const b2 of f.bricks) {
+      if (!b2.alive || !b2.isChain || processed.has(b2)) continue;
+      if (Math.abs(b2.r-src.r)<=1 && Math.abs(b2.c-src.c)<=1) {
+        const b2w = brickCenter(f, b2);
+        bolts.push({x1:srcW.x, y1:srcW.y, x2:b2w.x, y2:b2w.y, age:0, dur:180+chainCount*40});
+        destroy(f, b2);
+        if (!b2.alive) chainQueue.push({f, b:b2});
+      }
+    }
+    // Cross-formation chains
+    for (const f2 of formations) {
+      if (f2.id === f.id) continue;
+      for (const b2 of f2.bricks) {
+        if (!b2.alive || !b2.isChain || processed.has(b2)) continue;
+        const b2w = brickCenter(f2, b2);
+        if (Math.hypot(b2w.x-srcW.x, b2w.y-srcW.y) < 85) {
+          bolts.push({x1:srcW.x, y1:srcW.y, x2:b2w.x, y2:b2w.y, age:0, dur:240});
+          destroy(f2, b2);
+          if (!b2.alive) chainQueue.push({f:f2, b:b2});
+        }
+      }
+    }
+  }
+
+  if (chainCount > 0) {
+    score += chainCount * 75;
+    longestChain = Math.max(longestChain, chainCount);
+    bestChain = Math.max(bestChain, chainCount);
+    localStorage.setItem('vl_bestchain', bestChain);
+    addPopup(impX, impY - 28, `CHAIN ×${chainCount}!`, hue);
+    doShake(chainCount * 1.8);
+  }
+
+  lances.push({x1:CX, y1:CY, x2:farX, y2:farY, age:0, dur:LANCE_DUR, hue, hits:hits.length});
+  doShake(3.5);
+  nexusPulse = 9;
+
+  if (hits.length > 0) {
+    cam.tx = CX - impX; cam.ty = CY - impY; cam.tz = 1.16;
+    cam.active = true; cam.age = 0;
+  }
+
+  // Snap-back the aim marker
+  const savedSpd = aim.spd;
+  aim.spd = -savedSpd * 1.6;
+  setTimeout(() => { aim.spd = -aim.spd / 1.6; }, 110);
+
+  formations = formations.filter(f => f.bricks.some(b => b.alive));
+}
+
+// ── Start / Game Over ─────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  score = 0; cracks = 0; elapsed = 0; hue = 190;
+  longestChain = 0; bricksDestroyed = 0; swarmPhase = false;
+  formations = []; lances = []; bolts = []; particles = []; popups = []; crackLines = [];
+  nexusPulse = 0; nexusCrackT = 0; spawnTimer = 2000;
+  milestoneShown = new Set();
+  aim = {angle: -Math.PI/2, spd: (2*Math.PI)/3000, ghost: []};
+  aim2 = null;
+  cam = {x:0, y:0, zoom:1, tx:0, ty:0, tz:1, active:false, age:0};
+  shake = {x:0, y:0, mag:0};
+  sessions++; localStorage.setItem('vl_sessions', sessions);
+}
+
+function endGame() {
+  state = 'gameover';
+  doShake(16);
+  if (score > bestScore) { bestScore = score; localStorage.setItem('vl_best', bestScore); }
+}
+
+// ── Share ─────────────────────────────────────────────────────────────────
+function doShare() {
+  const txt = `I scored ${score} pts in VOID LANCE — ${cracks}/${MAX_CRACKS} shield cracks. Can you beat it?`;
+  const url = `${location.origin}${location.pathname}?challenge=${score}`;
+  if (navigator.share) navigator.share({title:'Void Lance', text:txt, url}).catch(()=>{});
+  else { navigator.clipboard.writeText(`${txt} ${url}`).catch(()=>{}); addPopup(CX, H*0.71, 'COPIED!', 160); }
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────
+canvas.addEventListener('pointerdown', e => {
+  if (state === 'start') { startGame(); return; }
+  if (state === 'gameover') {
+    const r = canvas.getBoundingClientRect();
+    const mx = (e.clientX-r.left)*(W/r.width), my = (e.clientY-r.top)*(H/r.height);
+    if (Math.abs(mx-CX)<115 && my > H*0.67 && my < H*0.75) { doShare(); return; }
+    startGame(); return;
+  }
+  fire(aim.angle);
+});
+document.addEventListener('keydown', e => {
+  if (e.code==='Space'||e.code==='Enter') { e.preventDefault();
+    if (state==='start') startGame();
+    else if (state==='playing') fire(aim.angle);
+    else if (state==='gameover') startGame();
+  }
+});
+
+// ── Update ────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+  elapsed += dt;
+  hue = (hue + dt * 0.018) % 360;
+
+  const diff = getDiff(elapsed);
+  aim.spd = diff.spd;
+  aim.ghost.unshift(aim.angle);
+  if (aim.ghost.length > 4) aim.ghost.pop();
+  aim.angle += aim.spd * dt;
+
+  // Swarm second marker
+  if (diff.swarm && !aim2) aim2 = {angle: aim.angle + Math.PI, spd: -diff.spd * 0.88};
+  if (aim2) aim2.angle += aim2.spd * dt;
+
+  // Spawn
+  spawnTimer -= dt;
+  if (spawnTimer <= 0 && formations.length < diff.max) {
+    spawnFormation(diff);
+    spawnTimer = diff.swarm ? 1100 + Math.random()*400 : 2200 + Math.random()*1000;
+  }
+
+  // Update formations
+  for (const f of formations) {
+    f.x += f.vx * dt; f.y += f.vy * dt; f.rot += f.rotSpd * dt;
+    if (f.nearMiss > 0) f.nearMiss -= dt;
+    for (const b of f.bricks) {
+      if (!b.alive) continue;
+      if (b.flashAge >= 0) b.flashAge += dt;
+      const bc = brickCenter(f, b);
+      if (Math.hypot(bc.x-CX, bc.y-CY) < NEXUS_R + 6) {
+        b.alive = false; cracks++;
+        score = Math.max(0, score - 100);
+        nexusCrackT = 600; doShake(cracks===1?6:cracks===2?12:22);
+        const ba = Math.atan2(bc.y-CY, bc.x-CX);
+        for (let i=0;i<3;i++) crackLines.push({angle:ba+(i-1)*0.28, len:NEXUS_R+10+Math.random()*22});
+        if (cracks >= MAX_CRACKS) { endGame(); return; }
+      }
+    }
+  }
+  formations = formations.filter(f => f.bricks.some(b => b.alive));
+
+  // Aging
+  lances = lances.filter(l => { l.age += dt; return l.age < l.dur; });
+  bolts  = bolts.filter(b  => { b.age  += dt; return b.age  < b.dur; });
+  popups = popups.filter(p => { p.age  += dt; return p.age  < p.dur; });
+  for (let i=particles.length-1; i>=0; i--) {
+    const p = particles[i]; p.age += dt;
+    if (p.age > 380) { particles.splice(i,1); continue; }
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.91; p.vy *= 0.91;
+  }
+
+  nexusPulse *= 0.90;
+  nexusCrackT = Math.max(0, nexusCrackT - dt);
+
+  // Camera
+  if (cam.active) {
+    cam.age += dt;
+    const t = clamp(cam.age / ZOOM_DUR, 0, 1);
+    cam.x = lerp(cam.x, cam.tx, 0.09); cam.y = lerp(cam.y, cam.ty, 0.09);
+    cam.zoom = lerp(cam.zoom, cam.tz, 0.09);
+    if (t >= 1) { cam.active = false; cam.tx = 0; cam.ty = 0; cam.tz = 1; }
+  } else {
+    cam.x = lerp(cam.x, 0, 0.1); cam.y = lerp(cam.y, 0, 0.1); cam.zoom = lerp(cam.zoom, 1, 0.1);
+  }
+
+  // Shake
+  if (shake.mag > 0.2) {
+    shake.x = (Math.random()-0.5)*shake.mag; shake.y = (Math.random()-0.5)*shake.mag;
+    shake.mag *= 0.84;
+  } else { shake.x = 0; shake.y = 0; shake.mag = 0; }
+
+  // Milestones
+  if (elapsed >= 30000 && !milestoneShown.has(30)) { milestoneShown.add(30); popups.push({x:CX, y:CY-60, text:'SHIELD WALLS ONLINE', hue:180, age:0, dur:2200}); }
+  if (elapsed >= 75000 && !milestoneShown.has(75)) { milestoneShown.add(75); popups.push({x:CX, y:CY-60, text:'ROTATION SURGE!', hue:45, age:0, dur:2200}); }
+  if (elapsed >= 90000 && !swarmPhase) { swarmPhase = true; popups.push({x:CX, y:CY-60, text:'⚡ SWARM PHASE!', hue:0, age:0, dur:2500}); }
+}
+
+// ── Render ────────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // Background nebula
+  const bg = ctx.createRadialGradient(CX, CY, 0, CX, CY, H*0.72);
+  bg.addColorStop(0, `hsla(${hue},55%,7%,1)`);
+  bg.addColorStop(0.55, `hsla(${(hue+60)%360},35%,3%,1)`);
+  bg.addColorStop(1, '#000003');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  for (const s of STARS) {
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.28);
+    ctx.fillStyle = `rgba(255,255,255,${s.a})`; ctx.fill();
+  }
+
+  // Camera transform
+  ctx.save();
+  ctx.translate(CX + shake.x, CY + shake.y);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-CX + cam.x, -CY + cam.y);
+
+  if (state === 'playing' || state === 'gameover') {
+
+    // Lances
+    for (const l of lances) {
+      const a = 1 - l.age/l.dur;
+      for (let g = 3; g >= 1; g--) {
+        ctx.beginPath(); ctx.moveTo(l.x1, l.y1); ctx.lineTo(l.x2, l.y2);
+        ctx.strokeStyle = `hsla(${l.hue},100%,${55+g*10}%,${a/g})`; ctx.lineWidth = g*2.4; ctx.stroke();
+      }
+    }
+
+    // Chain bolts
+    for (const b of bolts) {
+      const a = 1 - b.age/b.dur;
+      ctx.save(); ctx.strokeStyle = `rgba(160,210,255,${a*0.85})`; ctx.lineWidth = 2;
+      const sx = b.x2-b.x1, sy = b.y2-b.y1, segs = 5;
+      ctx.beginPath(); ctx.moveTo(b.x1, b.y1);
+      for (let i=1;i<segs;i++) {
+        const t=i/segs;
+        ctx.lineTo(b.x1+sx*t+(Math.random()-0.5)*10, b.y1+sy*t+(Math.random()-0.5)*10);
+      }
+      ctx.lineTo(b.x2, b.y2); ctx.stroke(); ctx.restore();
+    }
+
+    // Formations
+    for (const f of formations) {
+      ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.rot);
+      for (const b of f.bricks) {
+        const dying = !b.alive && b.dieAge >= 0;
+        const dieP = dying ? b.dieAge / 280 : 0;
+        if (dying) b.dieAge += 16; // approximate; updated in render
+        if (!b.alive && dieP >= 1) continue;
+
+        const lx = b.dx - f.fw/2, ly = b.dy - f.fh/2;
+        const fsh = b.flashAge >= 0 && b.flashAge < 250 ? b.flashAge/250 : 0;
+        let bh = b.isChain ? f.hue+42 : b.isDecoy ? 28 : b.hp < b.maxHp ? 0 : f.hue;
+        let bl = fsh > 0 ? lerp(55, 92, 1-fsh) : 52;
+        const ba = dying ? 1 - easeOut(dieP) : 1;
+        const bs = dying ? 1 - easeOut(dieP) * 0.8 : 1;
+
+        ctx.save();
+        ctx.translate(lx + BW/2, ly + BH/2);
+        ctx.scale(bs, bs);
+
+        if (b.isChain) {
+          ctx.fillStyle = `hsla(${bh},100%,${bl+22}%,${ba*0.28})`;
+          ctx.fillRect(-BW*0.65, -BH*0.65, BW*1.3, BH*1.3);
+        }
+        ctx.fillStyle = `hsla(${bh},78%,${bl}%,${ba})`;
+        ctx.fillRect(-BW/2, -BH/2, BW, BH);
+        ctx.strokeStyle = `hsla(${bh},100%,78%,${ba*0.55})`; ctx.lineWidth=1;
+        ctx.strokeRect(-BW/2, -BH/2, BW, BH);
+
+        if (b.isChain) {
+          ctx.beginPath(); ctx.arc(0, 0, 3, 0, 6.28);
+          ctx.fillStyle = `hsla(${bh+30},100%,88%,${ba})`; ctx.fill();
+        }
+        if (b.maxHp > 1 && b.alive) {
+          ctx.fillStyle = `rgba(255,80,80,0.75)`;
+          ctx.fillRect(-BW/2, BH/2-3, BW*(b.hp/b.maxHp), 2);
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // Near-miss ring
+      if (f.nearMiss > 0) {
+        ctx.beginPath(); ctx.arc(f.x, f.y, Math.max(f.fw,f.fh)*0.68, 0, 6.28);
+        ctx.strokeStyle = `rgba(255,155,0,${f.nearMiss/500*0.55})`; ctx.lineWidth = 2; ctx.stroke();
+      }
+    }
+
+    // Particles
+    for (const p of particles) {
+      const a = 1 - p.age/380;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r*a, 0, 6.28);
+      ctx.fillStyle = `hsla(${p.hue},100%,65%,${a})`; ctx.fill();
+    }
+
+    // Nexus glow rings
+    const nr = NEXUS_R + nexusPulse;
+    for (let g=4;g>=1;g--) {
+      ctx.beginPath(); ctx.arc(CX, CY, nr+g*7, 0, 6.28);
+      ctx.strokeStyle = `hsla(${hue},100%,60%,${0.05/g})`; ctx.lineWidth=g*2.5; ctx.stroke();
+    }
+    // Nexus core
+    const ng = ctx.createRadialGradient(CX, CY, 0, CX, CY, nr);
+    ng.addColorStop(0, `hsla(${hue},100%,82%,0.92)`);
+    ng.addColorStop(0.65, `hsla(${hue},80%,52%,0.72)`);
+    ng.addColorStop(1, `hsla(${hue},60%,32%,0.38)`);
+    ctx.beginPath(); ctx.arc(CX, CY, nr, 0, 6.28); ctx.fillStyle = ng; ctx.fill();
+    ctx.beginPath(); ctx.arc(CX, CY, nr, 0, 6.28);
+    ctx.strokeStyle = `hsla(${hue},100%,72%,0.82)`; ctx.lineWidth=2; ctx.stroke();
+
+    // Crack lines
+    if (crackLines.length) {
+      ctx.save(); ctx.translate(CX, CY);
+      const ca = nexusCrackT > 0 ? 1 : 0.65;
+      for (const cl of crackLines) {
+        ctx.beginPath(); ctx.moveTo(0,0);
+        ctx.lineTo(Math.cos(cl.angle)*cl.len, Math.sin(cl.angle)*cl.len);
+        ctx.strokeStyle = `rgba(255,70,70,${ca})`; ctx.lineWidth=1.8; ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Aim ghost trail
+    aim.ghost.forEach((ga, i) => {
+      const a = (1-(i+1)/5)*0.32;
+      const gx = CX+Math.cos(ga)*ORBIT_R, gy = CY+Math.sin(ga)*ORBIT_R;
+      ctx.beginPath(); ctx.arc(gx, gy, AIM_R*0.55, 0, 6.28);
+      ctx.fillStyle = `hsla(${hue+i*18},100%,65%,${a})`; ctx.fill();
+    });
+
+    // Orbit ring
+    ctx.beginPath(); ctx.arc(CX, CY, ORBIT_R, 0, 6.28);
+    ctx.strokeStyle = `hsla(${hue},55%,50%,0.22)`; ctx.lineWidth=1;
+    ctx.setLineDash([4,7]); ctx.stroke(); ctx.setLineDash([]);
+
+    // Aim marker
+    const ax = CX+Math.cos(aim.angle)*ORBIT_R, ay = CY+Math.sin(aim.angle)*ORBIT_R;
+    glow(ax, ay, AIM_R, hue, 0.85);
+    ctx.beginPath(); ctx.arc(ax, ay, AIM_R, 0, 6.28);
+    ctx.fillStyle = `hsl(${hue},100%,72%)`; ctx.fill();
+    ctx.beginPath(); ctx.moveTo(CX, CY); ctx.lineTo(ax, ay);
+    ctx.strokeStyle = `hsla(${hue},100%,70%,0.36)`; ctx.lineWidth=1; ctx.stroke();
+
+    // Second aim marker (swarm phase)
+    if (aim2) {
+      const a2x = CX+Math.cos(aim2.angle)*ORBIT_R, a2y = CY+Math.sin(aim2.angle)*ORBIT_R;
+      glow(a2x, a2y, AIM_R*0.78, (hue+180)%360, 0.65);
+      ctx.beginPath(); ctx.arc(a2x, a2y, AIM_R*0.78, 0, 6.28);
+      ctx.fillStyle = `hsl(${(hue+180)%360},100%,72%)`; ctx.fill();
+    }
+  }
+
+  ctx.restore(); // end camera
+
+  // Score popups
+  for (const p of popups) {
+    const t = p.age/p.dur;
+    const a = t<0.18 ? t/0.18 : t>0.72 ? 1-(t-0.72)/0.28 : 1;
+    const sc = t<0.08 ? t/0.08*1.22 : t<0.14 ? 1.22-(t-0.08)/0.06*0.22 : 1;
+    ctx.save(); ctx.translate(p.x, p.y - t*42); ctx.scale(sc, sc);
+    ctx.font = `bold ${p.text.length > 10 ? 13 : 16}px monospace`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = `hsla(${p.hue},100%,70%,${a})`; ctx.fillText(p.text, 0, 0);
+    ctx.restore();
+  }
+
+  // HUD
+  if (state === 'playing') {
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(8,8,168,48);
+    ctx.fillStyle = `hsl(${hue},80%,70%)`; ctx.font='bold 24px monospace';
+    ctx.textAlign='left'; ctx.textBaseline='middle'; ctx.fillText(`${score}`, 16, 26);
+    ctx.fillStyle='rgba(255,255,255,0.45)'; ctx.font='11px monospace'; ctx.fillText(`BEST: ${bestScore}`, 16, 46);
+
+    // Cracks (shield orbs)
+    for (let i=0;i<MAX_CRACKS;i++) {
+      const ox = W-16-i*26;
+      ctx.beginPath(); ctx.arc(ox, 22, 9, 0, 6.28);
+      ctx.fillStyle = i < MAX_CRACKS-cracks ? `hsl(${hue},80%,62%)` : 'rgba(255,40,40,0.22)'; ctx.fill();
+      ctx.strokeStyle='rgba(255,255,255,0.28)'; ctx.lineWidth=1; ctx.stroke();
+    }
+    if (longestChain > 0) {
+      ctx.textAlign='right'; ctx.fillStyle='rgba(255,255,255,0.55)'; ctx.font='11px monospace';
+      ctx.fillText(`CHAIN ×${longestChain}`, W-16, 44);
+    }
+
+    // Challenge banner
+    if (urlChallenge > 0 && elapsed < 8000) {
+      const a = elapsed < 6000 ? 1 : 1-(elapsed-6000)/2000;
+      ctx.fillStyle = `rgba(0,0,0,${a*0.65})`; ctx.fillRect(0, H-48, W, 48);
+      ctx.fillStyle = `rgba(255,200,90,${a})`; ctx.font='bold 12px monospace';
+      ctx.textAlign='center'; ctx.fillText(`BEAT THE CHALLENGE: ${urlChallenge} PTS`, CX, H-22);
+    }
+  }
+
+  // ── Start Screen ──
+  if (state === 'start') {
+    ctx.fillStyle='rgba(0,0,12,0.86)'; ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillStyle=`hsl(${hue},100%,70%)`; ctx.font='bold 54px monospace';
+    ctx.fillText('VOID', CX, H*0.24);
+    ctx.fillText('LANCE', CX, H*0.24+60);
+    ctx.fillStyle='rgba(255,255,255,0.55)'; ctx.font='13px monospace';
+    ctx.fillText('A rotating aim marker orbits your nexus.', CX, H*0.46);
+    ctx.fillText('TAP to fire a plasma lance through the alien', CX, H*0.46+20);
+    ctx.fillText('formations — before they crack your shield.', CX, H*0.46+40);
+    if (bestScore > 0) {
+      ctx.fillStyle=`hsla(${hue},80%,70%,0.88)`; ctx.font='bold 15px monospace';
+      ctx.fillText(`YOUR BEST: ${bestScore} — beat it?`, CX, H*0.62);
+    }
+    if (urlChallenge > 0) {
+      ctx.fillStyle='rgba(255,195,80,0.9)'; ctx.font='bold 14px monospace';
+      ctx.fillText(`CHALLENGE: beat ${urlChallenge} pts`, CX, H*0.68);
+    }
+    const pulse = Math.sin(Date.now()*0.003)*0.25+0.75;
+    ctx.fillStyle=`hsla(${hue},100%,70%,${pulse})`; ctx.font='bold 20px monospace';
+    ctx.fillText('TAP TO START', CX, H*0.82);
+    ctx.fillStyle='rgba(255,255,255,0.25)'; ctx.font='10px monospace';
+    ctx.fillText('VOID LANCE — FREE BROWSER GAME', CX, H*0.96);
+  }
+
+  // ── Game Over Screen ──
+  if (state === 'gameover') {
+    ctx.fillStyle='rgba(0,0,12,0.88)'; ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+
+    ctx.fillStyle='rgba(255,75,75,0.9)'; ctx.font='bold 26px monospace';
+    ctx.fillText('NEXUS DESTROYED', CX, H*0.16);
+
+    ctx.fillStyle=`hsl(${hue},100%,70%)`; ctx.font='bold 58px monospace';
+    ctx.fillText(`${score}`, CX, H*0.31);
+    ctx.fillStyle='rgba(255,255,255,0.45)'; ctx.font='15px monospace';
+    ctx.fillText('POINTS', CX, H*0.31+40);
+
+    ctx.fillStyle='rgba(255,255,255,0.65)'; ctx.font='13px monospace';
+    ctx.fillText(`${cracks} crack${cracks!==1?'s':''} · ${bricksDestroyed} bricks · chain ×${longestChain}`, CX, H*0.46);
+
+    if (score >= bestScore && bestScore >= 0) {
+      const delta = score - (bestScore === score ? 0 : bestScore);
+      ctx.fillStyle = '#4afa8a'; ctx.font='bold 14px monospace';
+      ctx.fillText(delta > 0 ? `NEW BEST! +${delta} pts` : 'PERSONAL BEST!', CX, H*0.53);
+    } else if (bestScore > score) {
+      ctx.fillStyle='rgba(255,155,70,0.9)'; ctx.font='14px monospace';
+      ctx.fillText(`${bestScore-score} pts from your best`, CX, H*0.53);
+    }
+
+    // Share button
+    ctx.fillStyle='rgba(255,255,255,0.12)';
+    ctx.roundRect(CX-112, H*0.63, 224, 40, 6);
+    ctx.fill();
+    ctx.strokeStyle=`hsla(${hue},60%,55%,0.45)`; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle=`hsl(${hue},80%,70%)`; ctx.font='bold 12px monospace';
+    ctx.fillText(`CHALLENGE A FRIEND — ${score} PTS`, CX, H*0.63+20);
+
+    // Retry button
+    ctx.fillStyle=`hsla(${hue},75%,38%,0.92)`;
+    ctx.roundRect(CX-112, H*0.76, 224, 52, 8);
+    ctx.fill();
+    ctx.strokeStyle=`hsl(${hue},100%,62%)`; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='bold 22px monospace';
+    ctx.fillText('FIRE AGAIN', CX, H*0.76+26);
+  }
+}
+
+// ── Loop ──────────────────────────────────────────────────────────────────
+function loop(ts) {
+  const dt = lastMs ? Math.min(ts - lastMs, 50) : 16;
+  lastMs = ts;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
